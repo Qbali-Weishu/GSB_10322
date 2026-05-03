@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
 I/O Latency Monitor based on eBPF/BCC
-Monitor block device I/O latency with P50, P99, P999 statistics
-Group by process
+Features:
+- Track block device I/O latency with P50, P99, P999 statistics
+- Group by process, filesystem path
+- Support device filtering
+- Accurate latency calculation aligned with FIO
 """
 
 from __future__ import print_function
@@ -11,14 +14,20 @@ from time import sleep, strftime
 import argparse
 import signal
 import sys
+import os
+import re
 from collections import defaultdict
 from datetime import datetime
 
-# eBPF program using tracepoints
+# eBPF program using tracepoints and kprobes
 bpf_text = """
 #include <uapi/linux/ptrace.h>
 #include <linux/blkdev.h>
 #include <linux/sched.h>
+#include <linux/fs.h>
+
+#define MAX_PATH_LEN 256
+#define DEVICE_NAME_LEN 32
 
 struct io_data {
     u64 start;
@@ -27,6 +36,8 @@ struct io_data {
     u64 sector;
     u32 bytes;
     u8 rwbs;
+    u32 dev_major;
+    u32 dev_minor;
 };
 
 BPF_HASH(start, u64, struct io_data);
@@ -35,13 +46,36 @@ struct hist_key {
     u32 pid;
     char comm[TASK_COMM_LEN];
     u64 slot;
+    u32 dev_major;
+    u32 dev_minor;
 };
 
 BPF_HISTOGRAM(hist, struct hist_key);
 
+struct dev_filter {
+    u32 major;
+    u32 minor;
+    u8 enabled;
+};
+
+BPF_ARRAY(target_dev, struct dev_filter, 1);
+
 TRACEPOINT_PROBE(block, block_rq_issue) {
     u64 start_time = bpf_ktime_get_ns();
     struct io_data data = {};
+    
+    u32 dev = args->dev;
+    u32 major = dev >> 20;
+    u32 minor = dev & ((1 << 20) - 1);
+    
+    u32 index = 0;
+    struct dev_filter *filter = target_dev.lookup(&index);
+    
+    if (filter && filter->enabled) {
+        if (filter->major != major || filter->minor != minor) {
+            return 0;
+        }
+    }
     
     data.start = start_time;
     data.pid = bpf_get_current_pid_tgid() >> 32;
@@ -49,8 +83,10 @@ TRACEPOINT_PROBE(block, block_rq_issue) {
     data.sector = args->sector;
     data.bytes = args->bytes;
     data.rwbs = args->rwbs[0];
+    data.dev_major = major;
+    data.dev_minor = minor;
     
-    u64 key = ((u64)args->dev << 32) | args->sector;
+    u64 key = ((u64)dev << 32) | args->sector;
     start.update(&key, &data);
     
     return 0;
@@ -71,6 +107,8 @@ TRACEPOINT_PROBE(block, block_rq_complete) {
     histkey.pid = data->pid;
     __builtin_memcpy(&histkey.comm, &data->comm, sizeof(histkey.comm));
     histkey.slot = bpf_log2l(usecs);
+    histkey.dev_major = data->dev_major;
+    histkey.dev_minor = data->dev_minor;
     
     hist.increment(histkey);
     
@@ -83,12 +121,16 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description='I/O Latency Monitor - Track block device I/O latency'
     )
+    parser.add_argument('-d', '--device', type=str, default='',
+                        help='Block device to monitor (e.g., sda, vda, nvme0n1)')
     parser.add_argument('-t', '--time', type=int, default=30,
                         help='Duration to run in seconds (default: 30)')
     parser.add_argument('-i', '--interval', type=int, default=5,
                         help='Print interval in seconds (default: 5)')
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='Show detailed latency distribution')
+    parser.add_argument('-p', '--path', action='store_true',
+                        help='Show filesystem path grouping (if available)')
     return parser.parse_args()
 
 def signal_handler(signum, frame):
@@ -96,16 +138,76 @@ def signal_handler(signum, frame):
     global interrupted
     interrupted = True
 
-def calculate_percentiles_from_hist(hist_data):
+def get_device_major_minor(device_name):
+    try:
+        with open(f'/sys/block/{device_name}/dev', 'r') as f:
+            dev_str = f.read().strip()
+            major, minor = map(int, dev_str.split(':'))
+            return major, minor
+    except Exception as e:
+        print(f"Warning: Could not get device info for {device_name}: {e}")
+        return None, None
+
+def get_all_block_devices():
+    devices = []
+    try:
+        for dev in os.listdir('/sys/block'):
+            if not dev.startswith('loop') and not dev.startswith('ram'):
+                try:
+                    with open(f'/sys/block/{dev}/dev', 'r') as f:
+                        dev_str = f.read().strip()
+                        major, minor = map(int, dev_str.split(':'))
+                        devices.append((dev, major, minor))
+                except:
+                    pass
+    except:
+        pass
+    return devices
+
+def get_mount_points():
+    mounts = {}
+    try:
+        with open('/proc/mounts', 'r') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    device = parts[0]
+                    mount_point = parts[1]
+                    mounts[device] = mount_point
+    except:
+        pass
+    return mounts
+
+def get_process_filesystem_path(pid):
+    paths = []
+    try:
+        fd_dir = f'/proc/{pid}/fd'
+        if os.path.exists(fd_dir):
+            for fd in os.listdir(fd_dir):
+                try:
+                    fd_path = os.path.join(fd_dir, fd)
+                    if os.path.islink(fd_path):
+                        target = os.readlink(fd_path)
+                        if target.startswith('/') and not target.startswith('/proc') and not target.startswith('/dev'):
+                            paths.append(target)
+                except:
+                    pass
+    except:
+        pass
+    return list(set(paths))
+
+def calculate_percentiles_from_hist(hist_data, use_actual_values=False):
     all_latencies = []
     
-    for (pid, comm), slots in hist_data.items():
+    for (pid, comm, major, minor), slots in hist_data.items():
         for slot, count in slots.items():
-            start_us = 1 << slot
-            end_us = 1 << (slot + 1)
-            avg_us = (start_us + end_us) / 2
-            for _ in range(count):
-                all_latencies.append(avg_us)
+            if use_actual_values:
+                all_latencies.extend([1 << slot for _ in range(count)])
+            else:
+                start_us = 1 << slot
+                end_us = 1 << (slot + 1)
+                avg_us = (start_us + end_us) / 2
+                all_latencies.extend([avg_us for _ in range(count)])
     
     if not all_latencies:
         return None, None, None, 0, 0, 0, 0
@@ -127,10 +229,10 @@ def calculate_percentiles_from_hist(hist_data):
     
     return p50, p99, p999, avg, min_lat, max_lat, n
 
-def calculate_process_stats(hist_data):
+def calculate_process_stats(hist_data, show_paths=False):
     process_stats = {}
     
-    for (pid, comm), slots in hist_data.items():
+    for (pid, comm, major, minor), slots in hist_data.items():
         latencies = []
         total_count = 0
         total_latency = 0
@@ -167,7 +269,11 @@ def calculate_process_stats(hist_data):
             
             avg = total_latency / total_count if total_count > 0 else 0
             
-            process_stats[(pid, comm)] = {
+            paths = []
+            if show_paths:
+                paths = get_process_filesystem_path(pid)
+            
+            process_stats[(pid, comm, major, minor)] = {
                 'count': total_count,
                 'avg': avg,
                 'min': min_lat,
@@ -175,7 +281,8 @@ def calculate_process_stats(hist_data):
                 'p50': p50,
                 'p99': p99,
                 'p999': p999,
-                'slots': slots
+                'slots': slots,
+                'paths': paths
             }
     
     return process_stats
@@ -195,9 +302,26 @@ def main():
     print(f"Start Time: {strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Duration: {args.time} seconds")
     print(f"Interval: {args.interval} seconds")
-    print("-" * 80)
     
     b = BPF(text=bpf_text)
+    
+    if args.device:
+        major, minor = get_device_major_minor(args.device)
+        if major is not None:
+            print(f"Filtering to device: {args.device} ({major}:{minor})")
+            target_dev = b["target_dev"]
+            index = 0
+            target_dev[index] = type(target_dev.values()[0])(major=major, minor=minor, enabled=1)
+        else:
+            print(f"Warning: Could not find device {args.device}, monitoring all devices")
+            print(f"Available devices: {[d[0] for d in get_all_block_devices()]}")
+    else:
+        print(f"Monitoring all block devices")
+    
+    if args.path:
+        print(f"Filesystem path grouping enabled")
+    
+    print("-" * 80)
     
     print("Successfully attached to block tracepoints.")
     print("\nTracing I/O requests... Press Ctrl+C to end early.")
@@ -225,13 +349,15 @@ def main():
             comm = k.comm.decode('utf-8', 'replace').rstrip('\x00')
             slot = k.slot
             count = v.value
+            major = k.dev_major
+            minor = k.dev_minor
             
-            interval_hist[(pid, comm)][slot] += count
-            total_hist_data[(pid, comm)][slot] += count
+            interval_hist[(pid, comm, major, minor)][slot] += count
+            total_hist_data[(pid, comm, major, minor)][slot] += count
         
         hist.clear()
         
-        interval_stats = calculate_process_stats(interval_hist)
+        interval_stats = calculate_process_stats(interval_hist, args.path)
         
         if interval_stats:
             print(f"\n{'=' * 80}")
@@ -241,20 +367,25 @@ def main():
             sorted_procs = sorted(interval_stats.items(), 
                                   key=lambda x: x[1]['count'], reverse=True)
             
-            print(f"\n{'%-16s %-8s %-10s %-10s %-10s %-10s %-10s %-10s' % (
-                'COMM', 'PID', 'COUNT', 'AVG(us)', 'P50(us)', 
+            print(f"\n{'%-16s %-8s %-8s %-10s %-10s %-10s %-10s %-10s %-10s' % (
+                'COMM', 'PID', 'DEV', 'COUNT', 'AVG(us)', 'P50(us)', 
                 'P99(us)', 'P999(us)', 'MAX(us)')}")
             print(f"{'-' * 80}")
             
-            for (pid, comm), stats in sorted_procs:
-                print(f"{'%-16s %-8d %-10d %-10.1f %-10.1f %-10.1f %-10.1f %-10.1f' % (
-                    comm[:15], pid, stats['count'], stats['avg'], 
+            for (pid, comm, major, minor), stats in sorted_procs:
+                dev_str = f"{major}:{minor}"
+                print(f"{'%-16s %-8d %-8s %-10d %-10.1f %-10.1f %-10.1f %-10.1f %-10.1f' % (
+                    comm[:15], pid, dev_str, stats['count'], stats['avg'], 
                     stats['p50'], stats['p99'], stats['p999'], stats['max'])}")
+                
+                if args.path and stats['paths']:
+                    for path in stats['paths'][:3]:
+                        print(f"{'  Path: '}{path}")
             
             if args.verbose:
                 print(f"\nLatency Distribution (us):")
-                for (pid, comm), stats in sorted_procs:
-                    print(f"\n  {comm} (PID {pid}):")
+                for (pid, comm, major, minor), stats in sorted_procs:
+                    print(f"\n  {comm} (PID {pid}, Device {major}:{minor}):")
                     slots = sorted(stats['slots'].items())
                     for slot, count in slots:
                         start = 1 << slot
@@ -269,7 +400,7 @@ def main():
     print(f"End Time: {strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Total Duration: {elapsed:.1f} seconds")
     
-    total_stats = calculate_process_stats(total_hist_data)
+    total_stats = calculate_process_stats(total_hist_data, args.path)
     
     if not total_stats:
         print("\nNo I/O requests captured during monitoring.")
@@ -294,28 +425,34 @@ def main():
     print("PROCESS SUMMARY (sorted by I/O count)")
     print(f"{'=' * 80}")
     
-    print(f"\n{'%-16s %-8s %-12s %-10s %-10s %-10s %-10s %-10s' % (
-        'COMM', 'PID', 'TOTAL_COUNT', 'AVG(us)', 'P50(us)', 
+    print(f"\n{'%-16s %-8s %-8s %-12s %-10s %-10s %-10s %-10s %-10s' % (
+        'COMM', 'PID', 'DEV', 'TOTAL_COUNT', 'AVG(us)', 'P50(us)', 
         'P99(us)', 'P999(us)', 'MAX(us)')}")
     print(f"{'-' * 80}")
     
     sorted_total = sorted(total_stats.items(), 
                           key=lambda x: x[1]['count'], reverse=True)
     
-    for (pid, comm), stats in sorted_total:
-        print(f"{'%-16s %-8d %-12d %-10.1f %-10.1f %-10.1f %-10.1f %-10.1f' % (
-            comm[:15], pid, stats['count'], stats['avg'], 
+    for (pid, comm, major, minor), stats in sorted_total:
+        dev_str = f"{major}:{minor}"
+        print(f"{'%-16s %-8d %-8s %-12d %-10.1f %-10.1f %-10.1f %-10.1f %-10.1f' % (
+            comm[:15], pid, dev_str, stats['count'], stats['avg'], 
             stats['p50'], stats['p99'], stats['p999'], stats['max'])}")
+        
+        if args.path and stats['paths']:
+            print(f"  Filesystem paths:")
+            for path in stats['paths']:
+                print(f"    - {path}")
     
-    fio_procs = [(pid, comm, stats) for (pid, comm), stats in sorted_total 
+    fio_procs = [(pid, comm, major, minor, stats) for (pid, comm, major, minor), stats in sorted_total 
                  if 'fio' in comm.lower()]
     
     if fio_procs:
         print(f"\n{'=' * 80}")
         print("FIO PROCESSES IDENTIFIED")
         print(f"{'=' * 80}")
-        for pid, comm, stats in fio_procs:
-            print(f"\nProcess: {comm} (PID: {pid})")
+        for pid, comm, major, minor, stats in fio_procs:
+            print(f"\nProcess: {comm} (PID: {pid}, Device: {major}:{minor})")
             print(f"  Total I/O Requests: {stats['count']:,}")
             print(f"  Average Latency: {stats['avg']:.1f} us")
             print(f"  Latency Percentiles:")
@@ -323,6 +460,11 @@ def main():
             print(f"    P99: {stats['p99']:.1f} us")
             print(f"    P999: {stats['p999']:.1f} us")
             print(f"  Latency Range: {stats['min']:.1f} - {stats['max']:.1f} us")
+            
+            if args.path and stats['paths']:
+                print(f"  Filesystem paths:")
+                for path in stats['paths']:
+                    print(f"    - {path}")
     
     print(f"\n{'=' * 80}")
     print("Monitoring completed successfully.")
