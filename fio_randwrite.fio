@@ -1,0 +1,14 @@
+[global]
+ioengine=libaio
+direct=1
+bs=4k
+iodepth=32
+runtime=30
+time_based
+group_reporting
+
+[random_write_1]
+filename=/tmp/fio_test_file
+rw=randwrite
+size=1G
+numjobs=1
